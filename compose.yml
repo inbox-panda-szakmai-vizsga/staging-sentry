@@ -1,0 +1,9 @@
+services:
+  sentry:
+    build: .
+    environment:
+      - PROJECT_ROOT=/mnt/project
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    
