@@ -18,8 +18,9 @@ WEBHOOK_SIGNING_SECRET = os.environ["WEBHOOK_SIGNING_SECRET"].encode("utf-8")
 
 def execute(cmd: list[str]) -> None:
     """Run cmd on the host (via PID 1's namespaces) in PROJECT_ROOT, raising on failure."""
-    nsenter = ["nsenter", "--target", "1", "--all", f"--wdns={PROJECT_ROOT}", "--"]
-    subprocess.run([*nsenter, *cmd], check=True)  # ruff: ignore[subprocess-without-shell-equals-true]  # cmd is never user input
+    nsenter = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]
+    host_cd = ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", str(PROJECT_ROOT)]
+    subprocess.run([*nsenter, *host_cd, *cmd], check=True)  # ruff: ignore[subprocess-without-shell-equals-true]  # cmd is never user input
 
 
 async def verify_signature(request: Request, x_hub_signature_256: Annotated[str | None, Header()] = None) -> None:
