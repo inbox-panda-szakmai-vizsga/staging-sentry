@@ -7,5 +7,5 @@ services:
     env_file:
       - .env
     volumes:
-      - /srv/inbox-panda:/mnt/project:ro
+      - /srv/inboxpanda:/mnt/project:ro
     
