@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -7,7 +8,7 @@ import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import traceback
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response
 
 
 api = FastAPI()
@@ -19,11 +20,15 @@ GH_PAT = os.environ["GH_PAT"]
 REGISTRY = "ghcr.io"
 
 
-def execute(cmd: list[str], stdin_data: str | None = None) -> None:
+async def execute(cmd: list[str], stdin_data: str | None = None) -> None:
     """Run cmd on the host (via PID 1's namespaces) in PROJECT_ROOT, raising on failure."""
     nsenter = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]
     host_cd = ["sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", str(PROJECT_ROOT)]
-    subprocess.run([*nsenter, *host_cd, *cmd], input=stdin_data, text=True, check=True)  # ruff: ignore[subprocess-without-shell-equals-true]  # cmd is never user input
+    args = [*nsenter, *host_cd, *cmd]
+    proc = await asyncio.create_subprocess_exec(*args, stdin=subprocess.PIPE if stdin_data is not None else None)
+    await proc.communicate(stdin_data.encode() if stdin_data is not None else None)
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, args)
 
 
 async def verify_signature(request: Request, x_hub_signature_256: Annotated[str | None, Header()] = None) -> None:
@@ -37,25 +42,38 @@ async def verify_signature(request: Request, x_hub_signature_256: Annotated[str 
         raise HTTPException(status_code=403, detail="Request signatures didn't match!")
 
 
-def registry_login() -> None:
+async def registry_login() -> None:
     """Log the host's docker into the registry. The PAT goes via stdin so it never appears in argv / ps."""
-    execute(["docker", "login", REGISTRY, "--username", GH_USER, "--password-stdin"], stdin_data=GH_PAT)
+    await execute(["docker", "login", REGISTRY, "--username", GH_USER, "--password-stdin"], stdin_data=GH_PAT)
+
+
+deploy_lock = asyncio.Lock()
+
+
+async def deploy(name: str) -> None:
+    """Run the full deploy. Runs after the webhook response is sent; deploys are serialized so publishes can't overlap."""
+    async with deploy_lock:
+        try:
+            await execute(["./repo", "ci", "full-deploy"])
+        except Exception:
+            logger.exception(f"Deploy after publish of {name} failed")
+            return
+    logger.info(f"Deployed after publish of {name}")
 
 
 @api.post("/webhook", dependencies=[Depends(verify_signature)])
-def root(p: dict[str, Any]):
+async def root(p: dict[str, Any], background_tasks: BackgroundTasks):
     payload: dict[str, dict[str, str]] = p
     name = payload["registry_package"]["name"]
 
     try:
-        registry_login()
-        execute(["./repo", "ci", "full-deploy"])
+        await registry_login()
     except Exception:
         traceback.print_exc()
         return Response(status_code=500)
 
-    logger.info(f"Deployed after publish of {name}")
-    return Response(status_code=201, content=name)
+    background_tasks.add_task(deploy, name)
+    return Response(status_code=200, content=name)
 
 
 @api.get("/health")
